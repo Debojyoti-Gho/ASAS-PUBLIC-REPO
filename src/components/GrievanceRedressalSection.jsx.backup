@@ -1,0 +1,782 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { X, MessageSquare, Clock, Download, AlertCircle, CheckCircle, FileText, Loader, Reply, ArrowLeft, Send } from 'lucide-react';
+import { listenToTeacherDisputes, updateDisputeStatus, addDisputeResponse, convertBase64ToBlob, sendDisputeMessage, listenToDisputeMessages } from '../disputeService';
+import { auth } from '../firebaseConfig';
+
+const GrievanceRedressalSection = ({ teacherUid }) => {
+  const [disputes, setDisputes] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [selectedDispute, setSelectedDispute] = useState(null);
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [responseText, setResponseText] = useState('');
+  const [isSubmittingResponse, setIsSubmittingResponse] = useState(false);
+  const [responseMessage, setResponseMessage] = useState({ type: '', text: '' });
+  const [sortBy, setSortBy] = useState('recent');
+  const [messages, setMessages] = useState([]);
+  const [messageInput, setMessageInput] = useState('');
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [showChat, setShowChat] = useState(false);
+  const [chatAttachments, setChatAttachments] = useState([]);
+  const [previewingAttachment, setPreviewingAttachment] = useState(null);
+  const messagesEndRef = useRef(null);
+  const messageUnsubscribeRef = useRef(null);
+  const chatFileInputRef = useRef(null);
+
+  useEffect(() => {
+    setLoading(true);
+    const unsubscribe = listenToTeacherDisputes(teacherUid, (data) => {
+      setDisputes(data);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [teacherUid]);
+
+  useEffect(() => {
+    if (selectedDispute?.id) {
+      const unsubscribe = listenToDisputeMessages(selectedDispute.id, (msgs) => {
+        setMessages(msgs);
+      });
+      messageUnsubscribeRef.current = unsubscribe;
+      return () => {
+        if (messageUnsubscribeRef.current) {
+          messageUnsubscribeRef.current();
+        }
+      };
+    }
+  }, [selectedDispute?.id]);
+
+  useEffect(() => {
+    if (messagesEndRef.current) {
+      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages]);
+
+  const getFilteredAndSortedDisputes = () => {
+    let filtered = disputes;
+
+    if (filterStatus !== 'all') {
+      filtered = disputes.filter(d => d.status === filterStatus);
+    }
+
+    if (sortBy === 'recent') {
+      return filtered.sort((a, b) => b.timestamp - a.timestamp);
+    } else if (sortBy === 'oldest') {
+      return filtered.sort((a, b) => a.timestamp - b.timestamp);
+    } else if (sortBy === 'student') {
+      return filtered.sort((a, b) => a.studentName.localeCompare(b.studentName));
+    }
+
+    return filtered;
+  };
+
+  const handleStatusUpdate = async (disputeId, newStatus) => {
+    try {
+      const result = await updateDisputeStatus(disputeId, newStatus);
+      if (result.success) {
+        setDisputes(prev =>
+          prev.map(d =>
+            d.id === disputeId ? { ...d, status: newStatus } : d
+          )
+        );
+        if (selectedDispute?.id === disputeId) {
+          setSelectedDispute({ ...selectedDispute, status: newStatus });
+        }
+      }
+    } catch (error) {
+      console.error('Error updating status:', error);
+    }
+  };
+
+  const handleSubmitResponse = async () => {
+    if (!responseText.trim() || !selectedDispute) {
+      setResponseMessage({ type: 'error', text: 'Please enter a response' });
+      return;
+    }
+
+    setIsSubmittingResponse(true);
+    try {
+      const currentUser = auth.currentUser;
+      const result = await addDisputeResponse(
+        selectedDispute.id,
+        responseText,
+        currentUser?.displayName || 'Teacher',
+        currentUser?.uid
+      );
+      if (result.success) {
+        setDisputes(prev =>
+          prev.map(d =>
+            d.id === selectedDispute.id
+              ? { ...d, response: responseText, status: 'reviewed' }
+              : d
+          )
+        );
+        setSelectedDispute({ ...selectedDispute, response: responseText, status: 'reviewed' });
+        setResponseText('');
+        setResponseMessage({ type: 'success', text: 'Response submitted successfully!' });
+        setTimeout(() => setResponseMessage({ type: '', text: '' }), 3000);
+      }
+    } catch (error) {
+      setResponseMessage({ type: 'error', text: 'Error submitting response: ' + error.message });
+    } finally {
+      setIsSubmittingResponse(false);
+    }
+  };
+
+  const downloadAttachment = (attachment, fileName) => {
+    try {
+      const blob = convertBase64ToBlob(attachment.data, attachment.type);
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = fileName;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch (error) {
+      console.error('Error downloading attachment:', error);
+    }
+  };
+
+  const downloadAudio = (audioData) => {
+    try {
+      const blob = convertBase64ToBlob(audioData.data, audioData.type);
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = `audio-evidence-${Date.now()}.webm`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch (error) {
+      console.error('Error downloading audio:', error);
+    }
+  };
+
+  const handleChatFileSelect = async (e) => {
+    const files = Array.from(e.target.files);
+    const maxFileSize = 10 * 1024 * 1024;
+
+    for (const file of files) {
+      if (file.size > maxFileSize) {
+        setResponseMessage({
+          type: 'error',
+          text: `File ${file.name} is too large. Maximum 10MB allowed.`
+        });
+        continue;
+      }
+
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const base64String = reader.result.split(',')[1];
+          setChatAttachments(prev => [...prev, {
+            data: base64String,
+            type: file.type,
+            size: file.size,
+            name: file.name
+          }]);
+        };
+        reader.readAsDataURL(file);
+      } catch (error) {
+        setResponseMessage({
+          type: 'error',
+          text: 'Error processing file: ' + error.message
+        });
+      }
+    }
+
+    if (chatFileInputRef.current) {
+      chatFileInputRef.current.value = '';
+    }
+  };
+
+  const removeChatAttachment = (index) => {
+    setChatAttachments(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const getFileIcon = (type) => {
+    if (type.startsWith('image/')) return '🖼️';
+    if (type === 'application/pdf') return '📄';
+    if (type.startsWith('audio/')) return '🎵';
+    return '📎';
+  };
+
+  const handleSendMessage = async () => {
+    if ((!messageInput.trim() && chatAttachments.length === 0) || !selectedDispute?.id) return;
+
+    setSendingMessage(true);
+    try {
+      const currentUser = auth.currentUser;
+      const result = await sendDisputeMessage(
+        selectedDispute.id,
+        currentUser?.uid,
+        'Teacher',
+        'teacher',
+        messageInput.trim(),
+        chatAttachments
+      );
+
+      if (result.success) {
+        setMessageInput('');
+        setChatAttachments([]);
+      }
+    } catch (err) {
+      console.error('Error sending message:', err);
+    } finally {
+      setSendingMessage(false);
+    }
+  };
+
+  const filteredDisputes = getFilteredAndSortedDisputes();
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-gradient-to-r from-amber-50 to-orange-50 rounded-2xl p-6 border border-amber-200">
+        <div className="flex items-start justify-between">
+          <div>
+            <h3 className="text-lg font-bold text-gray-800 flex items-center mb-2">
+              <MessageSquare size={24} className="mr-2 text-amber-600" />
+              Attendance Grievance Redressal
+            </h3>
+            <p className="text-sm text-gray-600">
+              Students can submit disputes for absence periods they believe are incorrect. Review submissions and provide responses within 24 hours.
+            </p>
+          </div>
+          <div className="bg-white rounded-full p-3 shadow-md">
+            <MessageSquare size={24} className="text-amber-600" />
+          </div>
+        </div>
+      </div>
+
+      {/* Controls */}
+      <div className="flex gap-4 flex-wrap">
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">Filter by Status</label>
+          <select
+            value={filterStatus}
+            onChange={(e) => setFilterStatus(e.target.value)}
+            className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent"
+          >
+            <option value="all">All Disputes</option>
+            <option value="pending">Pending</option>
+            <option value="reviewed">Reviewed</option>
+            <option value="resolved">Resolved</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">Sort By</label>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent"
+          >
+            <option value="recent">Most Recent</option>
+            <option value="oldest">Oldest First</option>
+            <option value="student">Student Name</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Disputes List */}
+      {loading ? (
+        <div className="flex items-center justify-center h-64">
+          <Loader size={32} className="text-amber-600 animate-spin" />
+        </div>
+      ) : filteredDisputes.length > 0 ? (
+        <>
+          {/* Disputes List */}
+          {!selectedDispute ? (
+            <div className="space-y-3">
+              {filteredDisputes.map((dispute) => (
+                <button
+                  key={dispute.id}
+                  onClick={() => setSelectedDispute(dispute)}
+                  className="w-full text-left p-4 rounded-lg border-2 border-gray-200 bg-white hover:border-amber-300 hover:shadow-md transition active:scale-95"
+                >
+                  <div className="flex items-start justify-between mb-2">
+                    <div className="flex-1 min-w-0">
+                      <p className="font-semibold text-gray-900 text-sm truncate">
+                        {dispute.studentName}
+                      </p>
+                      <p className="text-xs text-gray-600 mt-1 line-clamp-1">
+                        {dispute.periodSubject}
+                      </p>
+                      {dispute.studentClass && (
+                        <p className="text-xs text-gray-500 mt-1">
+                          📚 {dispute.studentClass}
+                        </p>
+                      )}
+                    </div>
+                    <div
+                      className={`px-2 py-1 rounded text-xs font-bold whitespace-nowrap ml-2 ${
+                        dispute.status === 'pending'
+                          ? 'bg-yellow-100 text-yellow-800'
+                          : dispute.status === 'reviewed'
+                          ? 'bg-blue-100 text-blue-800'
+                          : 'bg-green-100 text-green-800'
+                      }`}
+                    >
+                      {dispute.status.charAt(0).toUpperCase() + dispute.status.slice(1)}
+                    </div>
+                  </div>
+                  <p className="text-xs text-gray-500">
+                    {new Date(dispute.timestamp).toLocaleDateString()}
+                  </p>
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {/* Dispute Details Modal */}
+          {selectedDispute && (
+            <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex flex-col">
+              <div className="flex-1 overflow-hidden flex flex-col bg-white mt-auto rounded-t-3xl max-h-[90vh]">
+                {!showChat ? (
+                  <>
+                    {/* Dialog Header */}
+                    <div className="bg-gradient-to-r from-amber-500 to-orange-600 text-white p-4 flex items-start justify-between shrink-0">
+                      <div className="flex-1">
+                        <h4 className="text-lg font-bold mb-1">{selectedDispute.studentName}</h4>
+                        <p className="text-sm text-amber-100 line-clamp-1">{selectedDispute.studentEmail}</p>
+                      </div>
+                      <button
+                        onClick={() => setSelectedDispute(null)}
+                        className="p-2 hover:bg-white/20 rounded-full transition shrink-0"
+                      >
+                        <X size={20} />
+                      </button>
+                    </div>
+
+                    {/* Content - Scrollable */}
+                    <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                      {/* Quick Status */}
+                      <div className="bg-gradient-to-r from-amber-50 to-orange-50 p-4 rounded-lg border border-amber-200">
+                        <div className="flex items-center justify-between mb-3">
+                          <h5 className="font-semibold text-gray-900">Status</h5>
+                          <select
+                              value={selectedDispute.status}
+                              onChange={(e) =>
+                                handleStatusUpdate(selectedDispute.id, e.target.value)
+                              }
+                              className={`px-2 py-1 rounded text-xs font-medium border-2 ${
+                                selectedDispute.status === 'pending'
+                                  ? 'border-yellow-300 bg-yellow-50'
+                                  : selectedDispute.status === 'reviewed'
+                                  ? 'border-blue-300 bg-blue-50'
+                                  : 'border-green-300 bg-green-50'
+                              }`}
+                            >
+                              <option value="pending">Pending</option>
+                              <option value="reviewed">Reviewed</option>
+                              <option value="resolved">Resolved</option>
+                            </select>
+                          </div>
+                          <p className="text-xs text-gray-600">
+                            Submitted: {new Date(selectedDispute.timestamp).toLocaleDateString()}
+                          </p>
+                        </div>
+
+                        {/* Period Information */}
+                        <div>
+                          <h5 className="font-semibold text-gray-900 mb-2 text-sm">Period Information</h5>
+                          <div className="space-y-2 text-sm bg-gray-50 p-3 rounded-lg">
+                            <p>
+                              <span className="font-medium text-gray-700">Subject:</span>{' '}
+                              <span className="text-gray-900">{selectedDispute.periodSubject}</span>
+                            </p>
+                            <p>
+                              <span className="font-medium text-gray-700">Date:</span>{' '}
+                              <span className="text-gray-900">
+                                {new Date(selectedDispute.periodDate).toLocaleDateString()}
+                              </span>
+                            </p>
+                            <p>
+                              <span className="font-medium text-gray-700">Teacher:</span>{' '}
+                              <span className="text-gray-900">{selectedDispute.periodTeacherName}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Reason */}
+                        <div>
+                          <h5 className="font-semibold text-gray-900 mb-2 text-sm">Reason for Dispute</h5>
+                          <p className="text-sm text-gray-700 bg-gray-50 p-3 rounded-lg line-clamp-3">
+                            {selectedDispute.reason}
+                          </p>
+                        </div>
+
+                        {/* Evidence */}
+                        {(selectedDispute.attachmentNames?.length > 0 ||
+                          selectedDispute.audioData) && (
+                          <div>
+                            <h5 className="font-semibold text-gray-900 mb-2 text-sm">Evidence</h5>
+                            <div className="space-y-2">
+                              {selectedDispute.attachmentNames?.map((fileName, idx) => (
+                                <button
+                                  key={idx}
+                                  onClick={() =>
+                                    downloadAttachment(
+                                      selectedDispute.attachments[idx],
+                                      fileName
+                                    )
+                                  }
+                                  className="w-full flex items-center justify-between p-3 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <FileText size={16} className="text-blue-600 shrink-0" />
+                                    <span className="text-sm font-medium text-gray-900 truncate">
+                                      {fileName}
+                                    </span>
+                                  </div>
+                                  <Download size={16} className="text-blue-600 shrink-0" />
+                                </button>
+                              ))}
+                              {selectedDispute.audioData && (
+                                <div className="space-y-2">
+                                  <p className="text-xs font-medium text-gray-600 uppercase">
+                                    Audio Evidence
+                                  </p>
+                                  <audio
+                                    src={`data:${selectedDispute.audioData.type};base64,${selectedDispute.audioData.data}`}
+                                    controls
+                                    className="w-full"
+                                  />
+                                  <button
+                                    onClick={() => downloadAudio(selectedDispute.audioData)}
+                                    className="w-full flex items-center justify-center gap-2 p-2 bg-purple-50 border border-purple-200 rounded-lg hover:bg-purple-100 transition text-purple-600 text-sm font-medium"
+                                  >
+                                    <Download size={16} />
+                                    Download Audio
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Response */}
+                        {selectedDispute.response && (
+                          <div className="bg-green-50 p-3 rounded-lg border border-green-200">
+                            <p className="text-xs font-semibold text-green-800 mb-2">
+                              Your Response:
+                            </p>
+                            <p className="text-sm text-green-900 line-clamp-2">{selectedDispute.response}</p>
+                          </div>
+                        )}
+
+                        {/* Response Form */}
+                        {!selectedDispute.response && (
+                          <div className="space-y-3 border-t pt-4">
+                            <h5 className="font-semibold text-gray-900 text-sm flex items-center">
+                              <Reply size={16} className="mr-2" />
+                              Send Response
+                            </h5>
+                            <textarea
+                              value={responseText}
+                              onChange={(e) => setResponseText(e.target.value)}
+                              placeholder="Provide your response..."
+                              className="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent resize-none text-sm"
+                              rows={3}
+                              maxLength={2000}
+                            />
+                            <div className="text-right text-xs text-gray-500">
+                              {responseText.length}/2000
+                            </div>
+                            {responseMessage.text && (
+                              <div
+                                className={`p-3 rounded-lg flex gap-2 items-start text-sm ${
+                                  responseMessage.type === 'error'
+                                    ? 'bg-red-50 border border-red-200'
+                                    : 'bg-green-50 border border-green-200'
+                                }`}
+                              >
+                                {responseMessage.type === 'error' ? (
+                                  <AlertCircle
+                                    size={16}
+                                    className="text-red-600 flex-shrink-0 mt-0.5"
+                                  />
+                                ) : (
+                                  <CheckCircle
+                                    size={16}
+                                    className="text-green-600 flex-shrink-0 mt-0.5"
+                                  />
+                                )}
+                                <span
+                                  className={
+                                    responseMessage.type === 'error'
+                                      ? 'text-red-800'
+                                      : 'text-green-800'
+                                  }
+                                >
+                                  {responseMessage.text}
+                                </span>
+                              </div>
+                            )}
+                            <button
+                              onClick={handleSubmitResponse}
+                              disabled={
+                                isSubmittingResponse || !responseText.trim()
+                              }
+                              className={`w-full px-4 py-2 rounded-lg font-medium transition flex items-center justify-center gap-2 text-sm ${
+                                isSubmittingResponse || !responseText.trim()
+                                  ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                                  : 'bg-gradient-to-r from-amber-500 to-orange-600 text-white hover:shadow-lg'
+                              }`}
+                            >
+                              {isSubmittingResponse ? (
+                                <>
+                                  <Loader size={16} className="animate-spin" />
+                                  Sending...
+                                </>
+                              ) : (
+                                <>
+                                  <Reply size={16} />
+                                  Send Response
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Chat Button */}
+                      <div className="border-t border-gray-200 p-4 shrink-0">
+                        <button
+                          onClick={() => setShowChat(true)}
+                          className="w-full px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition font-medium flex items-center justify-center gap-2 text-sm"
+                        >
+                          <MessageSquare size={18} />
+                          Chat with Student
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex flex-col h-full">
+                    {/* Chat Header */}
+                    <div className="border-b border-gray-200 p-4 bg-amber-50 shrink-0">
+                      <button
+                        onClick={() => setShowChat(false)}
+                        className="flex items-center gap-2 text-amber-600 hover:text-amber-700 font-medium mb-3 text-sm"
+                      >
+                        <ArrowLeft size={18} />
+                        Back to Details
+                      </button>
+                      <h3 className="font-semibold text-gray-900 text-sm">{selectedDispute.periodSubject}</h3>
+                      <p className="text-xs text-gray-600">{selectedDispute.studentName}</p>
+                    </div>
+
+                    {/* Messages */}
+                    <div className="flex-1 overflow-y-auto p-3 space-y-2 bg-gray-50">
+                      {messages.length === 0 ? (
+                          <div className="text-center text-gray-500 py-8">
+                            <MessageSquare size={32} className="mx-auto mb-2 text-gray-300" />
+                            <p className="text-xs">No messages yet. Start a conversation!</p>
+                          </div>
+                        ) : (
+                          messages.map((msg) => {
+                            const isCurrentUser = msg.senderId === auth.currentUser?.uid;
+                            const isStudent = msg.senderType === 'student';
+                            return (
+                              <div
+                                key={msg.id}
+                                className={`flex ${isCurrentUser ? 'justify-end' : 'justify-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[85%] ${
+                                    isCurrentUser
+                                      ? 'bg-amber-600 text-white rounded-br-none'
+                                      : isStudent
+                                      ? 'bg-blue-100 text-gray-900 border border-blue-200 rounded-bl-none'
+                                      : 'bg-white text-gray-900 border border-gray-200 rounded-bl-none'
+                                  } px-3 py-2 rounded-lg text-sm`}
+                                >
+                                  {!isCurrentUser && (
+                                    <p className="text-xs font-semibold mb-0.5 opacity-75">
+                                      {msg.senderName}
+                                    </p>
+                                  )}
+                                  {msg.message && (
+                                    <p className="text-sm break-words">{msg.message}</p>
+                                  )}
+                                  
+                                  {msg.attachments && msg.attachments.length > 0 && (
+                                    <div className="mt-2 space-y-1">
+                                      {msg.attachments.map((att, idx) => {
+                                        const thumbnail = att.type.startsWith('image/') ? `data:${att.type};base64,${att.data}` : null;
+                                        return (
+                                          <button
+                                            key={idx}
+                                            onClick={() => setPreviewingAttachment(att)}
+                                            className="block w-full text-left"
+                                          >
+                                            {thumbnail ? (
+                                              <img
+                                                src={thumbnail}
+                                                alt={att.name}
+                                                className="max-w-full h-auto rounded-lg cursor-pointer hover:opacity-80 transition"
+                                              />
+                                            ) : (
+                                              <div className="bg-gray-200 bg-opacity-30 p-2 rounded-lg flex items-center gap-2 cursor-pointer hover:bg-opacity-50 transition text-xs">
+                                                <span>{getFileIcon(att.type)}</span>
+                                                <span className="truncate">{att.name}</span>
+                                              </div>
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  <p className={`text-xs mt-1 ${isCurrentUser ? 'text-amber-100' : 'text-gray-500'}`}>
+                                    {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                        <div ref={messagesEndRef} />
+                      </div>
+
+                      {/* Message Input */}
+                      <div className="border-t border-gray-200 bg-white space-y-2 shrink-0">
+                        {chatAttachments.length > 0 && (
+                          <div className="px-3 pt-2 border-b border-gray-200">
+                            <div className="grid grid-cols-3 gap-2">
+                              {chatAttachments.map((att, idx) => {
+                                const thumbnail = att.type.startsWith('image/') ? `data:${att.type};base64,${att.data}` : null;
+                                return (
+                                  <div
+                                    key={idx}
+                                    className="relative group rounded-lg overflow-hidden border border-gray-200 bg-gray-50 h-16"
+                                  >
+                                    {thumbnail ? (
+                                      <img
+                                        src={thumbnail}
+                                        alt={att.name}
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="w-full h-full flex items-center justify-center bg-gray-100">
+                                        <span className="text-lg">{getFileIcon(att.type)}</span>
+                                      </div>
+                                    )}
+                                    <button
+                                      onClick={() => removeChatAttachment(idx)}
+                                      className="absolute top-0.5 right-0.5 bg-red-500 text-white p-0.5 rounded-full opacity-0 group-hover:opacity-100 transition"
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="p-3 space-y-2">
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={messageInput}
+                              onChange={(e) => setMessageInput(e.target.value)}
+                              onKeyPress={(e) => e.key === 'Enter' && handleSendMessage()}
+                              placeholder="Type your message..."
+                              className="flex-1 px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent text-sm"
+                              disabled={sendingMessage}
+                            />
+                            <button
+                              onClick={() => chatFileInputRef.current?.click()}
+                              className="px-3 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg transition text-sm"
+                              disabled={sendingMessage}
+                            >
+                              📎
+                            </button>
+                            <button
+                              onClick={handleSendMessage}
+                              disabled={(!messageInput.trim() && chatAttachments.length === 0) || sendingMessage}
+                              className={`px-3 py-2 rounded-lg transition flex items-center gap-1 font-medium text-sm ${
+                                (!messageInput.trim() && chatAttachments.length === 0) || sendingMessage
+                                  ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                                  : 'bg-amber-600 text-white hover:bg-amber-700'
+                              }`}
+                            >
+                              {sendingMessage ? (
+                                <Loader size={16} className="animate-spin" />
+                              ) : (
+                                <Send size={16} />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <input
+                          ref={chatFileInputRef}
+                          type="file"
+                          multiple
+                          onChange={handleChatFileSelect}
+                          className="hidden"
+                          accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.xlsx,.xls,.mp3,.wav,.webm"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+          )}
+        </>
+      ) : (
+        <div className="bg-white rounded-lg border border-gray-200 p-12 text-center">
+          <MessageSquare size={48} className="mx-auto text-gray-300 mb-4" />
+          <p className="text-gray-600 font-medium mb-2">No disputes found</p>
+          <p className="text-gray-500 text-sm">
+            {filterStatus === 'all'
+              ? 'Students can submit disputes for absences they believe are incorrect'
+              : `No ${filterStatus} disputes at the moment`}
+          </p>
+        </div>
+      )}
+
+      {/* Preview Modal */}
+      {previewingAttachment && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 z-60 flex items-center justify-center p-4" onClick={() => setPreviewingAttachment(null)}>
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[85vh] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="flex justify-between items-center p-4 border-b border-gray-200">
+              <h3 className="text-sm font-semibold text-gray-900 truncate">
+                {previewingAttachment?.name}
+              </h3>
+              <button
+                onClick={() => setPreviewingAttachment(null)}
+                className="p-2 hover:bg-gray-100 rounded-full transition"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-4 max-h-[75vh] overflow-auto flex items-center justify-center bg-gray-50">
+              {previewingAttachment?.type.startsWith('image/') ? (
+                <img
+                  src={`data:${previewingAttachment?.type};base64,${previewingAttachment?.data}`}
+                  alt={previewingAttachment?.name}
+                  className="max-w-full h-auto rounded-lg"
+                />
+              ) : previewingAttachment?.type === 'application/pdf' ? (
+                <iframe
+                  src={`data:${previewingAttachment?.type};base64,${previewingAttachment?.data}`}
+                  className="w-full h-[600px]"
+                  title={previewingAttachment?.name}
+                />
+              ) : (
+                <div className="text-center text-gray-500 py-12">
+                  <FileText size={48} className="mx-auto mb-3 text-gray-400" />
+                  <p className="font-medium">Preview not available</p>
+                  <p className="text-sm mt-1">File type not supported for preview</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default GrievanceRedressalSection;
